@@ -1,0 +1,11 @@
+[Unit]
+Description=Mirror the HDMI/DP output volume onto the monitor's speakers over DDC/CI
+After=pipewire-pulse.service wireplumber.service
+
+[Service]
+ExecStart=%h/.local/bin/ddc-volume daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=pipewire-pulse.service

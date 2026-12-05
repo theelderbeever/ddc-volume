@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# ddc-volume: the HDMI/DP output's volume (tray slider, volume keys, any app)
+# controls the monitor's built-in speakers over DDC/CI, like BetterDisplay on macOS.
+#
+# Two halves:
+#  - WirePlumber hook (wireplumber/scripts/ddc-volume/keep-soft-volume.lua) keeps
+#    PipeWire from attenuating the audio (software volume pinned at 1.0).
+#  - This daemon mirrors the output's visible volume onto the monitor.
+# Mute stays PipeWire's own (instant) software mute. WirePlumber remembers the
+# volume across reboots; the daemon pushes it to the monitor at startup.
+#
+# Usage: ddc-volume daemon   # run by the systemd user service ddc-volume.service
+#        ddc-volume sync     # adopt the monitor's current volume (e.g. after
+#                            # using the monitor's own buttons)
+#        ddc-volume status   # show output volume vs. monitor volume
+#
+# Configuration (optional): ~/.config/ddc-volume.conf, a shell file that may set
+#   DDC_BUS=13                                   # I2C bus (default: first display ddcutil finds)
+#   SINK_PREFIX="alsa_output.pci-0000_01_00.1."  # PipeWire output(s) to mirror
+#   DDC_SLEEP_MULTIPLIER=0.5                     # ddcutil timing; raise if writes fail
+
+set -u
+
+DDC_BUS=""
+SINK_PREFIX="alsa_output.pci-0000_01_00.1."
+DDC_SLEEP_MULTIPLIER=0.5
+CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ddc-volume.conf"
+# shellcheck source=/dev/null
+[[ -r "$CONFIG" ]] && . "$CONFIG"
+
+RUN="${XDG_RUNTIME_DIR:-/tmp}/ddc-volume"
+mkdir -p "$RUN"
+STATE="$RUN/state"           # "<ddc volume> <ddc max> <muted 0|1>" — desired monitor state
+BUS_LOCK="$RUN/bus.lock"     # held while anything talks DDC
+WRITTEN="$RUN/written"       # last state sent to the monitor
+MAXFILE="$RUN/max"           # monitor's max volume value
+BUSFILE="$RUN/bus"           # resolved I2C bus
+
+log() { echo "$*" >&2; }
+
+resolve_bus() {
+    if [[ -z "$DDC_BUS" ]]; then
+        if [[ -s "$BUSFILE" ]]; then
+            DDC_BUS=$(<"$BUSFILE")
+        else
+            DDC_BUS=$(ddcutil detect --terse 2>/dev/null | sed -n 's|.*I2C bus:.*/dev/i2c-\([0-9]*\).*|\1|p' | head -1)
+            [[ -n "$DDC_BUS" ]] || { log "no DDC/CI display found (ddcutil detect)"; return 1; }
+            echo "$DDC_BUS" > "$BUSFILE"
+        fi
+    fi
+    DDC=(ddcutil --bus "$DDC_BUS" --noverify --sleep-multiplier "$DDC_SLEEP_MULTIPLIER")
+}
+
+# Parse terse ddcutil output "VCP 62 CNC x<mh> x<ml> x<sh> x<sl>" -> sets cur and max
+read_vcp() {
+    local _v _c _t mh ml sh sl
+    read -r _v _c _t mh ml sh sl < <("${DDC[@]}" --terse getvcp "$1" 2>/dev/null)
+    [[ "${sl:-}" == x* ]] || return 1
+    max=$(( 16#${mh#x} * 256 + 16#${ml#x} ))
+    cur=$(( 16#${sh#x} * 256 + 16#${sl#x} ))
+}
+
+find_sink() {
+    pactl list sinks short 2>/dev/null | awk -v p="$SINK_PREFIX" 'index($2,p)==1{print $2; exit}'
+}
+
+# Background writer: push the desired state until the monitor matches it.
+# Coalesces bursts (dragging the slider sends only the latest value).
+writer() {
+    exec 8>"$BUS_LOCK"
+    flock -n 8 || exit 0                    # another writer is already running
+    local want have vol vmax muted wvol wmax wmuted
+    while :; do
+        want=$(<"$STATE"); have=$(cat "$WRITTEN" 2>/dev/null || echo "- - -")
+        [[ "$want" == "$have" ]] && break
+        read -r vol vmax muted <<<"$want"
+        read -r wvol wmax wmuted <<<"$have"
+        if [[ "$muted" != "$wmuted" ]]; then
+            "${DDC[@]}" setvcp 8d $(( muted ? 1 : 2 )) >/dev/null 2>&1 || { log "DDC mute write failed"; exit 1; }
+        fi
+        if [[ "$vol" != "$wvol" ]]; then
+            "${DDC[@]}" setvcp 62 "$vol" >/dev/null 2>&1 || { log "DDC volume write failed"; exit 1; }
+        fi
+        echo "$want" > "$WRITTEN"
+    done
+    flock -u 8
+    # A change may have landed between the last check and unlocking: re-check.
+    [[ "$(<"$STATE")" != "$(cat "$WRITTEN")" ]] && exec "$0" __writer
+    exit 0
+}
+
+# Read the output's visible volume; if changed, queue it for the monitor.
+push() {
+    local sink pct vol vmax
+    sink=$(find_sink); [[ -n "$sink" ]] || return
+    pct=$(pactl get-sink-volume "$sink" 2>/dev/null | grep -oE '[0-9]+%' | head -1) || return
+    pct=${pct%\%}; [[ -n "$pct" ]] || return
+    vmax=$(cat "$MAXFILE")
+    (( pct > 100 )) && pct=100
+    vol=$(( pct * vmax / 100 ))
+    [[ "$vol $vmax 0" == "$(cat "$STATE" 2>/dev/null)" ]] && return
+    echo "$vol $vmax 0" > "$STATE"
+    setsid "$0" __writer </dev/null >/dev/null 2>&1 &
+}
+
+daemon() {
+    rm -f "$BUSFILE"
+    # Wait for the monitor to answer DDC (it may still be waking up at login).
+    for _ in $(seq 30); do resolve_bus && read_vcp 62 && break; rm -f "$BUSFILE"; DDC_BUS=""; sleep 2; done
+    echo "${max:-100}" > "$MAXFILE"
+    rm -f "$WRITTEN" "$STATE"         # force a full write of the saved state
+    for _ in $(seq 30); do [[ -n "$(find_sink)" ]] && break; sleep 1; done
+    push
+    log "running: ${SINK_PREFIX}* -> DDC bus $DDC_BUS (max ${max:-100})"
+    # Exits when PipeWire restarts; systemd restarts us.
+    pactl subscribe | while read -r line; do
+        [[ "$line" == *"on sink #"* ]] && push
+    done
+}
+
+sync_from_monitor() {
+    exec 8>"$BUS_LOCK"; flock -w 5 8 || exit 1
+    read_vcp 62 || { log "DDC read failed"; exit 1; }
+    local vol=$cur vmax=$(( max > 0 ? max : 100 )) sink
+    read_vcp 8d && (( cur == 1 )) && "${DDC[@]}" setvcp 8d 2 >/dev/null 2>&1   # mute is PipeWire's job
+    echo "$vmax" > "$MAXFILE"
+    echo "$vol $vmax 0" | tee "$STATE" > "$WRITTEN"
+    flock -u 8
+    sink=$(find_sink); [[ -n "$sink" ]] || { log "no output matching ${SINK_PREFIX}*"; exit 1; }
+    pactl set-sink-volume "$sink" "$(( vol * 100 / vmax ))%"
+    echo "$sink -> $(( vol * 100 / vmax ))%"
+}
+
+status() {
+    local sink; sink=$(find_sink)
+    echo "output:  ${sink:-<none matching ${SINK_PREFIX}*>}  $( [[ -n "$sink" ]] && pactl get-sink-volume "$sink" | grep -oE '[0-9]+%' | head -1)"
+    exec 8>"$BUS_LOCK"; flock -w 5 8
+    if read_vcp 62; then echo "monitor: bus $DDC_BUS  $cur/$max"; else echo "monitor: bus $DDC_BUS  DDC read failed"; fi
+    echo "service: $(systemctl --user is-active ddc-volume.service 2>/dev/null)"
+}
+
+case "${1:-}" in
+    __writer) resolve_bus || exit 1; writer ;;
+    daemon)   daemon ;;
+    sync)     resolve_bus || exit 1; sync_from_monitor ;;
+    status)   resolve_bus || exit 1; status ;;
+    *) echo "usage: $0 daemon | sync | status" >&2; exit 2 ;;
+esac
