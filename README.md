@@ -60,8 +60,9 @@ ddc-volume status
 ```
 
 `install.sh` symlinks the script, the WirePlumber hook and its config into place (so
-this repo stays the source of truth), copies the systemd unit, restarts WirePlumber
-and enables `ddc-volume.service`.
+this repo stays the source of truth), copies the systemd unit, enables `ddc-volume.service`
+(waiting until it has set the monitor volume) and then restarts WirePlumber.
+`uninstall.sh` restores any files `install.sh` backed up as `*.bak`.
 
 > **Before installing**, set your output's volume to roughly where you want the
 > monitor. On startup the daemon writes the current output volume to the monitor,

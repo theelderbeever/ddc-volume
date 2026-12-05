@@ -30,11 +30,23 @@ install -Dm644 "$REPO/systemd/ddc-volume.service" "$UNITS/ddc-volume.service"
 echo "installed $UNITS/ddc-volume.service"
 
 systemctl --user daemon-reload
+# Start the daemon first and wait until it has pushed the output volume to the
+# monitor, so that loading the hook (which stops PipeWire attenuating) never
+# plays audio at the monitor's old, possibly full, volume.
+RUN="${XDG_RUNTIME_DIR:-/tmp}/ddc-volume"
+systemctl --user stop ddc-volume.service 2>/dev/null || true
+rm -f "$RUN/written"
+systemctl --user enable --now ddc-volume.service
+echo "waiting for ddc-volume to set the monitor volume..."
+for _ in $(seq 90); do
+    [[ -s "$RUN/written" && "$(cat "$RUN/written")" == "$(cat "$RUN/state" 2>/dev/null)" ]] && break
+    sleep 1
+done
+[[ -s "$RUN/written" ]] \
+    || echo "warning: monitor volume not set yet; check: journalctl --user -u ddc-volume" >&2
 # Restart only WirePlumber (not PipeWire) to load the hook: restarting PipeWire
 # itself can leave Plasma's volume keys disconnected until kded6 is restarted.
 systemctl --user restart wireplumber
-systemctl --user enable --now ddc-volume.service
-systemctl --user restart ddc-volume.service
 
 echo
 echo "Done. Check with: ddc-volume status"

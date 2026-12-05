@@ -27,6 +27,7 @@ DDC_SLEEP_MULTIPLIER=0.5
 CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/ddc-volume.conf"
 # shellcheck source=/dev/null
 [[ -r "$CONFIG" ]] && . "$CONFIG"
+CONFIG_BUS="$DDC_BUS"        # empty = auto-detect
 
 RUN="${XDG_RUNTIME_DIR:-/tmp}/ddc-volume"
 mkdir -p "$RUN"
@@ -35,8 +36,13 @@ BUS_LOCK="$RUN/bus.lock"     # held while anything talks DDC
 WRITTEN="$RUN/written"       # last state sent to the monitor
 MAXFILE="$RUN/max"           # monitor's max volume value
 BUSFILE="$RUN/bus"           # resolved I2C bus
+ADOPTED="$RUN/adopted"       # "<pct> <ddc volume> <ddc max>" last adopted by `sync`
+WRITE_ATTEMPTS=5             # per value, 1 s apart, before the writer gives up
 
 log() { echo "$*" >&2; }
+
+# Replace a file atomically so concurrent readers never see it empty or partial.
+put() { printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"; }
 
 resolve_bus() {
     if [[ -z "$DDC_BUS" ]]; then
@@ -45,19 +51,39 @@ resolve_bus() {
         else
             DDC_BUS=$(ddcutil detect --terse 2>/dev/null | sed -n 's|.*I2C bus:.*/dev/i2c-\([0-9]*\).*|\1|p' | head -1)
             [[ -n "$DDC_BUS" ]] || { log "no DDC/CI display found (ddcutil detect)"; return 1; }
-            echo "$DDC_BUS" > "$BUSFILE"
+            put "$BUSFILE" "$DDC_BUS"
         fi
     fi
     DDC=(ddcutil --bus "$DDC_BUS" --noverify --sleep-multiplier "$DDC_SLEEP_MULTIPLIER")
 }
 
-# Parse terse ddcutil output "VCP 62 CNC x<mh> x<ml> x<sh> x<sl>" -> sets cur and max
+# Parse terse ddcutil getvcp output -> sets cur and max (max=0 if not reported):
+#   "VCP 62 C <cur> <max>"                    continuous (MCCS 2.0)
+#   "VCP 62 CNC x<mh> x<ml> x<sh> x<sl>"      complex non-continuous
+#   "VCP 8D SNC x<sl>"                        simple non-continuous
 read_vcp() {
-    local _v _c _t mh ml sh sl
-    read -r _v _c _t mh ml sh sl < <("${DDC[@]}" --terse getvcp "$1" 2>/dev/null)
-    [[ "${sl:-}" == x* ]] || return 1
-    max=$(( 16#${mh#x} * 256 + 16#${ml#x} ))
-    cur=$(( 16#${sh#x} * 256 + 16#${sl#x} ))
+    local _v _c t a b c d hex='^x[0-9a-fA-F]+$'
+    read -r _v _c t a b c d < <("${DDC[@]}" --terse getvcp "$1" 2>/dev/null)
+    case "${t:-}" in
+        C)   [[ "${a:-}" =~ ^[0-9]+$ && "${b:-}" =~ ^[0-9]+$ ]] || return 1
+             cur=$a; max=$b ;;
+        CNC) [[ "${a:-}" =~ $hex && "${b:-}" =~ $hex && "${c:-}" =~ $hex && "${d:-}" =~ $hex ]] || return 1
+             max=$(( 16#${a#x} * 256 + 16#${b#x} ))
+             cur=$(( 16#${c#x} * 256 + 16#${d#x} )) ;;
+        SNC) [[ "${a:-}" =~ $hex ]] || return 1
+             cur=$(( 16#${a#x} )); max=0 ;;
+        *)   return 1 ;;
+    esac
+}
+
+# DDC write with retries (the monitor may be asleep or busy).
+ddc_set() {
+    local i
+    for (( i = 1; i <= WRITE_ATTEMPTS; i++ )); do
+        "${DDC[@]}" setvcp "$1" "$2" >/dev/null 2>&1 && return 0
+        (( i < WRITE_ATTEMPTS )) && sleep 1
+    done
+    return 1
 }
 
 find_sink() {
@@ -69,24 +95,31 @@ find_sink() {
 writer() {
     exec 8>"$BUS_LOCK"
     flock -n 8 || exit 0                    # another writer is already running
-    local want have vol vmax muted wvol wmax wmuted
+    local want have vol vmax muted wvol wmax wmuted failed=""
     while :; do
-        want=$(<"$STATE"); have=$(cat "$WRITTEN" 2>/dev/null || echo "- - -")
-        [[ "$want" == "$have" ]] && break
+        want=$(cat "$STATE" 2>/dev/null); have=$(cat "$WRITTEN" 2>/dev/null || echo "- - -")
+        [[ -z "$want" || "$want" == "$have" ]] && break
         read -r vol vmax muted <<<"$want"
         read -r wvol wmax wmuted <<<"$have"
-        if [[ "$muted" != "$wmuted" ]]; then
-            "${DDC[@]}" setvcp 8d $(( muted ? 1 : 2 )) >/dev/null 2>&1 || { log "DDC mute write failed"; exit 1; }
+        [[ "${vol:-}" =~ ^[0-9]+$ && "${muted:-}" =~ ^[01]$ ]] || { log "bad state: '$want'"; failed=$want; break; }
+        if [[ "$muted" != "${wmuted:-}" ]]; then
+            ddc_set 8d $(( muted ? 1 : 2 )) || { log "DDC mute write failed (bus $DDC_BUS)"; failed=$want; break; }
         fi
-        if [[ "$vol" != "$wvol" ]]; then
-            "${DDC[@]}" setvcp 62 "$vol" >/dev/null 2>&1 || { log "DDC volume write failed"; exit 1; }
+        if [[ "$vol" != "${wvol:-}" ]]; then
+            ddc_set 62 "$vol" || { log "DDC volume write failed (bus $DDC_BUS)"; failed=$want; break; }
         fi
-        echo "$want" > "$WRITTEN"
+        put "$WRITTEN" "$want"
     done
     flock -u 8
     # A change may have landed between the last check and unlocking: re-check.
-    [[ "$(<"$STATE")" != "$(cat "$WRITTEN")" ]] && exec "$0" __writer
-    exit 0
+    # After a failure, only go again if there is a newer value to try; otherwise
+    # the next push (any sink event) retries, since WRITTEN still differs.
+    want=$(cat "$STATE" 2>/dev/null)
+    if [[ -n "$want" && "$want" != "$(cat "$WRITTEN" 2>/dev/null)" && "$want" != "$failed" ]]; then
+        exec "$0" __writer
+    fi
+    [[ -z "$failed" ]]
+    exit
 }
 
 # Read the output's visible volume; if changed, queue it for the monitor.
@@ -95,23 +128,39 @@ push() {
     sink=$(find_sink); [[ -n "$sink" ]] || return
     pct=$(pactl get-sink-volume "$sink" 2>/dev/null | grep -oE '[0-9]+%' | head -1) || return
     pct=${pct%\%}; [[ -n "$pct" ]] || return
-    vmax=$(cat "$MAXFILE")
+    vmax=$(cat "$MAXFILE" 2>/dev/null); [[ "$vmax" =~ ^[0-9]+$ ]] && (( vmax > 0 )) || vmax=100
     (( pct > 100 )) && pct=100
-    vol=$(( pct * vmax / 100 ))
-    [[ "$vol $vmax 0" == "$(cat "$STATE" 2>/dev/null)" ]] && return
-    echo "$vol $vmax 0" > "$STATE"
-    setsid "$0" __writer </dev/null >/dev/null 2>&1 &
+    local apct avol amax
+    read -r apct avol amax 2>/dev/null < "$ADOPTED"
+    if [[ "${apct:-}" == "$pct" && "${amax:-}" == "$vmax" ]]; then
+        vol=$avol                                  # keep the value `sync` adopted
+    else
+        vol=$(( (pct * vmax * 2 + 100) / 200 ))    # round to nearest
+    fi
+    local want="$vol $vmax 0"
+    # Skip only if this value is already queued AND written; if a writer gave up
+    # (WRITTEN differs), spawn another one to retry.
+    [[ "$want" == "$(cat "$STATE" 2>/dev/null)" && "$want" == "$(cat "$WRITTEN" 2>/dev/null)" ]] && return
+    put "$STATE" "$want"
+    # stderr stays on the daemon's (the journal) so writer errors are visible.
+    setsid "$0" __writer </dev/null >/dev/null &
 }
 
 daemon() {
     rm -f "$BUSFILE"
     # Wait for the monitor to answer DDC (it may still be waking up at login).
-    for _ in $(seq 30); do resolve_bus && read_vcp 62 && break; rm -f "$BUSFILE"; DDC_BUS=""; sleep 2; done
-    echo "${max:-100}" > "$MAXFILE"
-    rm -f "$WRITTEN" "$STATE"         # force a full write of the saved state
+    local ok=""
+    for _ in $(seq 30); do
+        resolve_bus && read_vcp 62 && { ok=1; break; }
+        rm -f "$BUSFILE"; DDC_BUS="$CONFIG_BUS"; sleep 2
+    done
+    [[ -n "$ok" ]] || { log "monitor not answering DDC on bus ${DDC_BUS:-?}; assuming max 100"; max=100; }
+    (( ${max:-0} > 0 )) || max=100
+    put "$MAXFILE" "$max"
+    rm -f "$WRITTEN" "$STATE" "$ADOPTED"   # force a full write of the saved state
     for _ in $(seq 30); do [[ -n "$(find_sink)" ]] && break; sleep 1; done
     push
-    log "running: ${SINK_PREFIX}* -> DDC bus $DDC_BUS (max ${max:-100})"
+    log "running: ${SINK_PREFIX}* -> DDC bus ${DDC_BUS:-?} (max $max)"
     # Exits when PipeWire restarts; systemd restarts us.
     pactl subscribe | while read -r line; do
         [[ "$line" == *"on sink #"* ]] && push
@@ -121,14 +170,18 @@ daemon() {
 sync_from_monitor() {
     exec 8>"$BUS_LOCK"; flock -w 5 8 || exit 1
     read_vcp 62 || { log "DDC read failed"; exit 1; }
-    local vol=$cur vmax=$(( max > 0 ? max : 100 )) sink
+    local vol=$cur vmax=$(( max > 0 ? max : 100 )) sink pct
+    (( vol > vmax )) && vol=$vmax
+    pct=$(( (vol * 200 + vmax) / (2 * vmax) ))             # round to nearest
     read_vcp 8d && (( cur == 1 )) && "${DDC[@]}" setvcp 8d 2 >/dev/null 2>&1   # mute is PipeWire's job
-    echo "$vmax" > "$MAXFILE"
-    echo "$vol $vmax 0" | tee "$STATE" > "$WRITTEN"
+    put "$MAXFILE" "$vmax"
+    put "$ADOPTED" "$pct $vol $vmax"    # so push maps this pct back to exactly $vol
+    put "$STATE" "$vol $vmax 0"
+    put "$WRITTEN" "$vol $vmax 0"
     flock -u 8
     sink=$(find_sink); [[ -n "$sink" ]] || { log "no output matching ${SINK_PREFIX}*"; exit 1; }
-    pactl set-sink-volume "$sink" "$(( vol * 100 / vmax ))%"
-    echo "$sink -> $(( vol * 100 / vmax ))%"
+    pactl set-sink-volume "$sink" "${pct}%"
+    echo "$sink -> ${pct}%"
 }
 
 status() {

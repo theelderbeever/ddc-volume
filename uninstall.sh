@@ -10,7 +10,13 @@ UNITS="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 systemctl --user disable --now ddc-volume.service 2>/dev/null
 rm -f "$UNITS/ddc-volume.service"
-rm -f "$HOME/.local/bin/ddc-volume" "$WP_SCRIPTS/ddc-volume" "$WP_CONF/60-ddc-volume.conf"
+# Remove our symlinks and restore anything install.sh backed up in their place.
+for path in "$HOME/.local/bin/ddc-volume" "$WP_SCRIPTS/ddc-volume" "$WP_CONF/60-ddc-volume.conf"; do
+    [[ -L "$path" ]] && rm -f "$path"
+    if [[ -e "$path.bak" && ! -e "$path" && ! -L "$path" ]]; then
+        mv "$path.bak" "$path"; echo "restored $path from $path.bak"
+    fi
+done
 systemctl --user daemon-reload
 systemctl --user restart wireplumber
 rm -rf "${XDG_RUNTIME_DIR:-/tmp}/ddc-volume"
